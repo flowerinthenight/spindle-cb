@@ -2,7 +2,7 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/flowerinthenight/spindle-cb.svg)](https://pkg.go.dev/github.com/flowerinthenight/spindle-cb)
 
 > [!IMPORTANT]
-> This library targets ClockBound v3 (`main` / `3.0.0-rc.0`+) of the [ClockBound daemon](https://github.com/aws/clock-bound) and aligns with [spindle v3](https://github.com/flowerinthenight/spindle) locking semantics, API, and TLA+ safety invariants.
+> The `v3` branch (default) targets ClockBound v3 (`main` / `3.0.0-rc.0`+) of the [ClockBound daemon](https://github.com/aws/clock-bound) and aligns with [spindle v3](https://github.com/flowerinthenight/spindle) locking semantics, API, and TLA+ safety invariants. For the legacy ClockBound 2.0 / spindle v2 version, see the `main` branch.
 
 ## spindle-cb
 
@@ -127,19 +127,22 @@ java -cp tla2tools.jar tlc2.TLC -config spindle_tla.cfg spindle_tla.tla
 
 ## Running the sample on AWS
 
-A sample cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with the ClockBound daemon already set up and running.
+A sample Amazon Linux 2023 cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an EC2 instance or [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with the ClockBound 3.0 daemon and `libclockbound` built and running.
 
 ```sh
-# Create a launch template. ImageId here is Amazon Linux, default VPC.
-# You can remove the "KeyName" line if SSH access is not needed.
+# Look up the latest Amazon Linux 2023 x86_64 AMI in your region:
+$ AL2023_AMI=$(aws ssm get-parameter \
+  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query 'Parameter.Value' --output text)
+
+# Create a launch template (remove KeyName if using SSM Session Manager instead of SSH):
 $ aws ec2 create-launch-template \
   --launch-template-name spindle-lt \
   --version-description version1 \
-  --launch-template-data '
-  {
-    "UserData":"'"$(cat startup-aws-asg.sh | base64 -w 0)"'",
-    "ImageId":"ami-0fe289b44779ce58a",
-    "InstanceType":"t3.medium",
+  --launch-template-data '{
+    "UserData":"'"$(base64 -w 0 startup-aws-asg.sh)"'",
+    "ImageId":"'"$AL2023_AMI"'",
+    "InstanceType":"c6i.large",
     "KeyName":"keyName"
   }'
 
