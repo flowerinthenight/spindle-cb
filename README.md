@@ -1,74 +1,137 @@
 [![main](https://github.com/flowerinthenight/spindle-cb/actions/workflows/main.yml/badge.svg)](https://github.com/flowerinthenight/spindle-cb/actions/workflows/main.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/flowerinthenight/spindle-cb.svg)](https://pkg.go.dev/github.com/flowerinthenight/spindle-cb)
 
-> [!IMPORTANT]  
-> This library is still using the `main-2.0` branch of the [ClockBound daemon](https://github.com/aws/clock-bound).
+> [!IMPORTANT]
+> This library targets ClockBound v3 (`main` / `3.0.0-rc.0`+) of the [ClockBound daemon](https://github.com/aws/clock-bound) and aligns with [spindle v3](https://github.com/flowerinthenight/spindle) locking semantics, API, and TLA+ safety invariants.
 
 ## spindle-cb
 
-A distributed locking library (port of [spindle](https://github.com/flowerinthenight/spindle)) built on [aws/clock-bound](https://github.com/aws/clock-bound), and PostgreSQL (storage).
+A distributed locking library (port of [spindle v3](https://github.com/flowerinthenight/spindle)) built on [aws/clock-bound](https://github.com/aws/clock-bound) and PostgreSQL (storage).
 
-Using this library requires the [ClockBound daemon](https://github.com/aws/clock-bound) (making it AWS-only), and [CGO](https://pkg.go.dev/cmd/cgo), due to its dependency on the [clockbound-ffi-go](https://github.com/flowerinthenight/clockbound-ffi-go) library.
+Production deployments require the [ClockBound daemon](https://github.com/aws/clock-bound) (AWS EC2/EKS) and [CGO](https://pkg.go.dev/cmd/cgo) via [clockbound-ffi-go](https://github.com/flowerinthenight/clockbound-ffi-go). For high-availability leader safety matching Cloud Spanner, back PostgreSQL with synchronous/RPO=0 replication (such as Amazon Aurora PostgreSQL or Amazon RDS Multi-AZ).
 
-One use case for this library is [leader election](https://en.wikipedia.org/wiki/Leader_election). If you want one host/node/pod to be the leader within a cluster/group, you can achieve that with this library. When the leader fails, it will fail over to another host/node/pod within a specific timeout. That said, you might want to check out [hedge-cb](https://github.com/flowerinthenight/hedge-cb/), which is a memberlist tracking library built on top of this library.
+### Key Correctness Properties (v3 Parity)
+
+* **Single-statement atomic acquire/takeover:** Uses PostgreSQL `INSERT ... ON CONFLICT (name) DO UPDATE ... WHERE owner = EXCLUDED.owner OR lease_until <= $earliest RETURNING token`.
+* **Sound ClockBound interval math (fail closed):** Never collapses `[Earliest, Latest]` into a midpoint and never consults PostgreSQL's server wall clock. Leaders stay active only while `cb.Latest < lease_until - buffer`; challengers take over only when `cb.Earliest >= lease_until`. Any ClockBound error or non-`SYNCHRONIZED` status immediately fails closed and drops leadership.
+* **Strictly monotonic `BIGINT` fencing tokens:** Every acquisition, takeover, heartbeat, and graceful release atomically increments `token = token + 1` in PostgreSQL. Graceful release expires `lease_until = 0` in place instead of deleting the row so `token` never resets.
+* **CAS heartbeats and leader context cancellation:** Heartbeats enforce `WHERE name = $2 AND owner = $3 AND token = $4 AND lease_until > $5`. Losing the CAS, expiring locally, or losing clock sync cancels the leader callback's `context.Context`.
+* **Formal verification:** Includes [spindle_tla.tla](./spindle_tla.tla) and [spindle_tla.cfg](./spindle_tla.cfg) specifying `UniqueTokens`, `AtMostOneDBLeader`, `ValidDBToken`, `MutualExclusion`, and `MonotonicDBToken` under bounded ClockBound uncertainty (`Epsilon`) and clock-sync faults.
 
 ## Usage
 
-At the moment, the table needs to be created beforehand (`spindle` and `locktable` are just examples):
+Create the lock table beforehand (or pass `spindle.WithEnsureTable(true)` if the database role has `CREATE` privileges):
 
 ```sql
--- create the database:
 CREATE DATABASE spindle;
 
--- create the table:
 CREATE TABLE locktable (
-    name TEXT PRIMARY KEY,
-    heartbeat TIMESTAMP,
-    token TIMESTAMP,
-    writer TEXT
+    name        TEXT PRIMARY KEY,
+    owner       TEXT NOT NULL,
+    token       BIGINT NOT NULL,
+    lease_until BIGINT NOT NULL
 );
 ```
 
-After creating the lock object, you will call the `Run(...)` function which will attempt to acquire a named lock at a regular interval (lease duration) until cancelled. A `HasLock()` function is provided which returns true (along with the lock token) if the lock is successfully acquired. Something like:
+Run the lock loop with `WithLeaderCallback(...)`, honoring the leader `context.Context` and passing `state.Token` as a monotonic fencing token to downstream conditional writes:
 
 ```go
+package main
+
 import (
-    ...
+    "context"
+    "database/sql"
+    "log"
+    "os"
+    "os/signal"
+    "syscall"
+    "time"
+
     "github.com/flowerinthenight/spindle-cb"
     _ "github.com/jackc/pgx/v5/stdlib"
 )
 
 func main() {
-    // error checks redacted
-    db, _ := sql.Open("pgx", *dbstr)
+    db, err := sql.Open("pgx", os.Getenv("POSTGRES_DSN"))
+    if err != nil {
+        log.Fatal(err)
+    }
     defer db.Close()
 
-    done := make(chan error, 1) // notify me when done (optional)
-    quit, cancel := context.WithCancel(context.Background()) // for cancel
+    quit, cancel := context.WithCancel(context.Background())
+    lock, err := spindle.New(
+        db, "locktable", "mylock",
+        spindle.WithDuration(10), // seconds (minimum 5s)
+        spindle.WithEnsureTable(true),
+        spindle.WithLeaderCallback(nil,
+            func(ctx context.Context, state spindle.LeaderState) {
+                if !state.Leader {
+                    return // lost leadership
+                }
 
-    // Create the lock object using a 5s lease duration using 'locktable' above.
-    lock := spindle.New(db, "locktable", "mylock", spindle.WithDuration(5000))
+                // Do leader work using ctx; cancelled when leadership is lost.
+                // Use state.Token as a monotonic fencing token for downstream writes.
+                go func() {
+                    ticker := time.NewTicker(time.Second)
+                    defer ticker.Stop()
+                    for {
+                        select {
+                        case <-ctx.Done():
+                            return
+                        case <-ticker.C:
+                            // Do leader work here...
+                        }
+                    }
+                }()
+            }),
+    )
+    if err != nil {
+        log.Fatal(err)
+    }
 
-    lock.Run(quit, done) // start the main loop, async
+    done := make(chan error, 1)
+    lock.Run(quit, done)
 
-    time.Sleep(time.Second * 20)
-    locked, token := lock.HasLock()
-    log.Println("HasLock:", locked, token)
-    time.Sleep(time.Second * 20)
-
+    sigch := make(chan os.Signal, 1)
+    signal.Notify(sigch, syscall.SIGINT, syscall.SIGTERM)
+    <-sigch
     cancel()
     <-done
 }
 ```
 
-## Running the sample
+## Testing
 
-A sample cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with the ClockBound daemon already setup and running.
+Unit tests run without AWS ClockBound using an injected test clock (`WithClock`) and an in-memory PostgreSQL-semantics driver:
+
+```sh
+# macOS (or Linux with libclockbound installed):
+go test -race -v ./...
+
+# Linux without libclockbound installed:
+CGO_ENABLED=0 go test -v ./...
+```
+
+To run the PostgreSQL integration tests as well, set `POSTGRES_DSN`:
+
+```sh
+POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
+  go test -race -v ./...
+```
+
+To model-check the TLA+ specification with TLC:
+
+```sh
+java -cp tla2tools.jar tlc2.TLC -config spindle_tla.cfg spindle_tla.tla
+```
+
+## Running the sample on AWS
+
+A sample cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with the ClockBound daemon already set up and running.
 
 ```sh
 # Create a launch template. ImageId here is Amazon Linux, default VPC.
 # You can remove the "KeyName" line if SSH access is not needed.
-# (Added newlines for readability. Might not run when copied as is.)
 $ aws ec2 create-launch-template \
   --launch-template-name spindle-lt \
   --version-description version1 \
@@ -89,17 +152,8 @@ $ aws autoscaling create-auto-scaling-group \
   --tags Key=Name,Value=spindle-asg \
   --availability-zones {target-zone}
 
-# You can now SSH to the instance. Note that it might take some time before
-# ClockBound is running due to the need to build it in Rust. You can wait
-# for the `clockbound` process, or tail the startup script output, like so:
-$ tail -f /var/log/cloud-init-output.log
-
-# Run the sample code:
-# Download the latest release sample from GitHub.
-$ tar xvzf spindle-{version}-x86_64-linux.tar.gz
-
 # Run multiple instances of `example` to see locking taking place:
-$ ./example -db postgres://postgres:pass@loc.rds.amazonaws.com:5432/spindle
+$ ./example -db postgres://postgres:pass@loc.rds.amazonaws.com:5432/spindle -dbg
 ```
 
 <p align="left">

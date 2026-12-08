@@ -3,26 +3,48 @@ package spindle
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"os"
-	"strconv"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
-	"github.com/flowerinthenight/clockbound-ffi-go"
 	"github.com/google/uuid"
-	gaxv2 "github.com/googleapis/gax-go/v2"
 )
 
 var (
-	ErrNotRunning = fmt.Errorf("spindle: not running")
+	// ErrTokenSuperseded is returned when a heartbeat fails its CAS check because
+	// the lock row is missing, expired, released, or owned by a newer token.
+	ErrTokenSuperseded = errors.New("heartbeat failed: lock row missing or token superseded")
+
+	// ErrLeaseExpired is returned when ClockBound indicates the local lease window
+	// has reached or passed its safe expiry boundary.
+	ErrLeaseExpired = errors.New("spindle: lease expired")
+
+	// ErrInvalidTableName is returned when the configured lock table name is invalid.
+	ErrInvalidTableName = errors.New("spindle: table name must match [a-zA-Z_][a-zA-Z0-9_]*")
+
+	// ErrNilDB is returned by Run if no database handle was supplied to New.
+	ErrNilDB = errors.New("spindle: nil sql.DB client")
 )
 
-type FnLeaderCallback func(data any, msg []byte)
+var validTableName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// LeaderState represents the state of the lock passed to the leader callback.
+type LeaderState struct {
+	Data   any   // arbitrary data passed via WithLeaderCallback
+	Leader bool  // true if the current node is the leader
+	Token  int64 // the monotonic fencing token of the current lock (0 when not leader)
+}
+
+// LeaderCallback is the function signature for the leader callback.
+// IMPORTANT: This callback must not block.
+type LeaderCallback func(ctx context.Context, state LeaderState)
 
 type Option interface {
 	Apply(*Lock)
@@ -39,12 +61,12 @@ type withDuration int64
 
 func (w withDuration) Apply(o *Lock) { o.duration = int64(w) }
 
-// WithDuration sets the locker's lease duration in ms. Minimum is 1000ms.
+// WithDuration sets the locker's lease duration in seconds. Minimum is 5s.
 func WithDuration(v int64) Option { return withDuration(v) }
 
 type withLeaderCallback struct {
 	d any
-	h FnLeaderCallback
+	h LeaderCallback
 }
 
 func (w withLeaderCallback) Apply(o *Lock) {
@@ -52,12 +74,30 @@ func (w withLeaderCallback) Apply(o *Lock) {
 	o.cbLeader = w.h
 }
 
-// WithLeaderCallback sets the node's callback function when it a
-// leader is selected (or deselected). The msg arg for h will be
-// set to either 0 or 1.
-func WithLeaderCallback(d any, h FnLeaderCallback) Option {
+// WithLeaderCallback sets the node's callback function when a leader is
+// selected (or deselected). When Leader is true, the provided context is
+// cancelled when leadership is lost. Use Token as a monotonic fencing token
+// for downstream writes.
+func WithLeaderCallback(d any, h LeaderCallback) Option {
 	return withLeaderCallback{d, h}
 }
+
+type withEnsureTable bool
+
+func (w withEnsureTable) Apply(o *Lock) { o.ensureTable = bool(w) }
+
+// WithEnsureTable configures Run to execute CREATE TABLE IF NOT EXISTS for
+// the lock table before entering the lock loop. CREATE privileges required.
+func WithEnsureTable(v bool) Option { return withEnsureTable(v) }
+
+type withClock struct{ c Clock }
+
+func (w withClock) Apply(o *Lock) { o.clock = w.c }
+
+// WithClock overrides the default AWS ClockBound client. Intended for unit and
+// integration tests (or custom ClockBound bindings); production AWS builds
+// default to the native ClockBound FFI client and fail closed if unavailable.
+func WithClock(c Clock) Option { return withClock{c} }
 
 type withLogger struct{ l *log.Logger }
 
@@ -66,378 +106,559 @@ func (w withLogger) Apply(o *Lock) { o.logger = w.l }
 // WithLogger sets the locker's logger object.
 func WithLogger(v *log.Logger) Option { return withLogger{v} }
 
-type Lock struct {
-	cb       *clockbound.Client // clockbound client
-	db       *sql.DB            // assumed postgres
-	table    string             // table name
-	name     string             // lock name
-	id       string             // unique id for this instance
-	duration int64              // lock duration in ms
-	iter     atomic.Int64
-	ttoken   *time.Time
-	mtx      *sync.Mutex
-	logger   *log.Logger
-	active   atomic.Int32
+type withDebug bool
 
-	cbLeader     FnLeaderCallback // leader callback
-	cbLeaderData any              // arbitrary data passed to fnLeader
+func (w withDebug) Apply(o *Lock) { o.debug = bool(w) }
+
+// WithDebug enables verbose per-iteration logging.
+func WithDebug(v bool) Option { return withDebug(v) }
+
+type Lock struct {
+	db           *sql.DB
+	clock        Clock
+	table        string
+	name         string
+	id           string
+	duration     int64 // lease duration in seconds
+	ensureTable  bool
+	iter         atomic.Int64
+	tok          atomic.Int64
+	leaseUntilNs atomic.Int64
+	logger       *log.Logger
+	debug        bool
+	active       atomic.Int32
+
+	cbLeader     LeaderCallback
+	cbLeaderData any
 }
 
-// Run starts the main lock loop which can be canceled using the input context. You can
-// provide an optional done channel if you want to be notified when the loop is done.
-func (l *Lock) Run(ctx context.Context, done ...chan error) error {
-	var leader atomic.Int32 // for heartbeat
-	go func() {
-		min := (time.Millisecond * time.Duration(l.duration)) / 2
-		bo := gaxv2.Backoff{
-			Max: time.Millisecond * time.Duration(l.duration),
-		}
-
-		for {
-			if ctx.Err() == context.Canceled {
-				return // not foolproof due to delay
-			}
-
-			switch {
-			case leader.Load() > 0:
-				var tm time.Duration
-				for {
-					tm = bo.Pause()
-					if tm >= min {
-						break
-					}
-				}
-
-				l.heartbeat()
-				time.Sleep(tm)
+// Run starts the main lock loop which can be cancelled using the input context.
+// If done is non-nil, a nil or error value is sent when the loop exits.
+func (l *Lock) Run(ctx context.Context, done chan error) {
+	sendDone := func(err error) {
+		if done != nil {
+			select {
+			case done <- err:
 			default:
-				time.Sleep(time.Second)
+			}
+		}
+	}
+
+	if l.db == nil {
+		sendDone(ErrNilDB)
+		return
+	}
+
+	if err := l.ensureLockTable(ctx); err != nil {
+		sendDone(err)
+		return
+	}
+
+	clock := l.clock
+	ownsClock := false
+	if clock == nil {
+		var err error
+		clock, err = newDefaultClock()
+		if err != nil {
+			sendDone(err)
+			return
+		}
+		ownsClock = true
+	}
+
+	l.active.Store(1)
+	leaseDuration := time.Second * time.Duration(l.duration)
+
+	type cbEvent struct {
+		leader bool
+		token  int64
+		ctx    context.Context
+	}
+
+	cbChIn := make(chan cbEvent)
+	cbChOut := make(chan cbEvent)
+
+	var wgSend sync.WaitGroup
+	wgSend.Add(1)
+	go func() {
+		defer wgSend.Done()
+		defer close(cbChOut)
+		var q []cbEvent
+		inCh := cbChIn
+		for {
+			if len(q) == 0 {
+				if inCh == nil {
+					return
+				}
+				ev, ok := <-inCh
+				if !ok {
+					return
+				}
+				q = append(q, ev)
+			} else {
+				select {
+				case ev, ok := <-inCh:
+					if !ok {
+						inCh = nil
+					} else {
+						q = append(q, ev)
+					}
+				case cbChOut <- q[0]:
+					q = q[1:]
+				}
 			}
 		}
 	}()
 
+	var wgCb sync.WaitGroup
+	wgCb.Add(1)
+	go func() {
+		defer wgCb.Done()
+		for ev := range cbChOut {
+			if l.cbLeader != nil {
+				l.cbLeader(ev.ctx, LeaderState{
+					Data:   l.cbLeaderData,
+					Leader: ev.leader,
+					Token:  ev.token,
+				})
+			}
+		}
+	}()
+
+	var leaderCancel context.CancelFunc
+
 	leaderCallback := func(state int) {
-		if l.cbLeader != nil {
-			l.cbLeader(l.cbLeaderData, []byte(fmt.Sprintf("%d", state)))
-		}
-	}
-
-	locked := func() bool {
-		// See if there is an active leased lock
-		// (could be us, could be someone else).
-		token, diff, err := l.checkLock()
-		if err != nil {
-			// NOTE: Not the same as spindle.
-			return false // lock available
-		}
-
-		// We are leader now.
-		if l.token() == token {
-			leader.Add(1)
-			if leader.Load() == 1 {
-				l.heartbeat() // only on 1
+		var evCtx context.Context
+		var tok int64
+		if state == 1 {
+			evCtx, leaderCancel = context.WithCancel(ctx)
+			tok = l.token()
+		} else {
+			if leaderCancel != nil {
+				leaderCancel()
+				leaderCancel = nil
 			}
-
-			leaderCallback(1)
-			l.logger.Println("leader active (me)")
-			return true
+			evCtx = context.Background()
+			tok = 0
 		}
 
-		// We're not leader now.
-		if diff > 0 {
-			var alive bool
-			switch {
-			case diff <= l.duration: // ideally
-				alive = true
-			case diff > l.duration:
-				// Sometimes, its going to go beyond duration+drift, even in normal
-				// situations. In that case, we will allow a new leader for now.
-				ovr := float64((diff - l.duration))
-				alive = ovr <= 1000 // allow 1s drift
-			}
-
-			if alive {
-				leaderCallback(0)
-				l.logger.Println("leader active (not me)")
-				leader.Store(0) // reset heartbeat
-				return true
-			}
-		}
-
-		return false // lock available
-	}
-
-	var initial atomic.Int32
-	var active atomic.Int32
-	initial.Store(1)
-
-	attemptLeader := func() {
-		defer func(begin time.Time) {
-			l.logger.Printf("round %v took %v", l.Iterations(), time.Since(begin))
-			l.active.Store(1) // global
-			active.Store(0)   // local
-			l.iter.Add(1)
-		}(time.Now())
-
-		active.Store(1) // local
-		if locked() {
+		if l.cbLeader == nil {
 			return
 		}
 
-		// Attempt first ever lock. Only one node should be able to do this successfully.
-		if initial.Load() == 1 {
-			prefix := "init:"
-			now, _ := l.cb.Now()
-			mt := midTime(now)
-			var q strings.Builder
-			fmt.Fprintf(&q, "insert into %s ", l.table)
-			fmt.Fprintf(&q, "(name, heartbeat, token, writer) ")
-			fmt.Fprintf(&q, "values (")
-			fmt.Fprintf(&q, "'%s',", l.name)
-			fmt.Fprintf(&q, "$1,")
-			fmt.Fprintf(&q, "$2,")
-			fmt.Fprintf(&q, "'%s')", l.id)
-			_, err := l.db.Exec(q.String(), mt, mt)
-			if err == nil {
-				l.setToken(&mt)
-				l.logger.Printf("%v got the lock with token %v", prefix, l.token())
-				return
-			}
-
-			initial.Store(0)
-		}
-
-		// For the succeeding lock attempts.
-		if initial.Load() == 0 {
-			prefix := "next:"
-			token, _, err := l.getCurrentToken()
-			if err != nil {
-				l.logger.Printf("%v getCurrentToken failed: %v", prefix, err)
-				return
-			}
-
-			if token == 0 {
-				l.logger.Printf("%v read token failed: empty", prefix)
-				return
-			}
-
-			// Attempt to grab the next lock. Multiple nodes could potentially do this successfully.
-			now, _ := l.cb.Now()
-			mt := midTime(now)
-			nxt := fmt.Sprintf("%v_%v", l.name, token)
-			var q strings.Builder
-			fmt.Fprintf(&q, "insert into %s ", l.table)
-			fmt.Fprintf(&q, "(name) ")
-			fmt.Fprintf(&q, "values ('%s')", nxt)
-			_, err = l.db.Exec(q.String())
-			if err == nil {
-				// We got the lock. Attempt to update the current token to this commit timestamp.
-				var q strings.Builder
-				fmt.Fprintf(&q, "update %s set ", l.table)
-				fmt.Fprintf(&q, "heartbeat = $1, ")
-				fmt.Fprintf(&q, "token = $2, ")
-				fmt.Fprintf(&q, "writer = $3 ")
-				fmt.Fprintf(&q, "where name = $4")
-				_, err = l.db.Exec(q.String(), mt, mt, l.id, l.name)
-				if err != nil {
-					l.logger.Printf("%v update token failed: %v", prefix, err)
-					return
-				}
-
-				l.setToken(&mt) // doesn't mean we're leader
-				l.logger.Printf("%v got the lock with token %v", prefix, l.token())
-			}
-		}
+		cbChIn <- cbEvent{state == 1, tok, evCtx}
 	}
-
-	tick := time.NewTicker(time.Millisecond * time.Duration(l.duration))
-	quit := context.WithValue(ctx, struct{}{}, nil)
-	first := make(chan struct{}, 1)
-	first <- struct{}{}
 
 	go func() {
-		l.cb = clockbound.New()
-		_, err := l.cb.Now() // ensure
-		if err != nil {
-			l.logger.Printf("clockbound failed (id=%v): %v", l.id, err)
-			return
-		}
+		defer func() {
+			l.active.Store(0)
+			if ownsClock {
+				clock.Close()
+			}
+			close(cbChIn)
+			wgSend.Wait()
+			wgCb.Wait()
+			sendDone(nil)
+		}()
 
-		defer l.cb.Close()
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+
+		// Scale the latency buffer dynamically based on lease duration.
+		// For a 10s lease, floor is 500ms. For a 5s lease, floor is 250ms.
+		bufferFloor := max(50*time.Millisecond, leaseDuration/20)
+		bufferCeil := leaseDuration / 3
+		var avgLatency time.Duration
+		buffer := bufferFloor
+		var expire time.Duration
+		var leader bool
+		var wasLeader bool
+		firstRun := true
+		var remaining time.Duration
 
 		for {
 			select {
-			case <-first: // immediately before 1st tick
-				go attemptLeader()
-			case <-tick.C: // duration heartbeat
-				if active.Load() == 1 {
-					continue
+			case <-ctx.Done():
+				l.active.Store(0)
+				if leader {
+					if leaderCancel != nil {
+						leaderCancel()
+						leaderCancel = nil
+					}
+					l.release()
+					l.setToken(0)
+					l.setLeaseUntil(0)
+					leaderCallback(0)
 				}
-
-				go attemptLeader()
-			case <-quit.Done():
-				if len(done) > 0 {
-					done[0] <- nil
-				}
-
-				l.active.Store(0) // global
-				tick.Stop()
 				return
+			case <-timer.C:
+			}
+
+			l.iter.Add(1)
+			start := time.Now()
+
+			var err error
+			if leader {
+				cbNow, cbErr := safeNow(clock)
+				if cbErr != nil {
+					err = cbErr
+					leader = false
+					l.setToken(0)
+					l.setLeaseUntil(0)
+					remaining = 0
+					l.logger.Printf("clockbound failed, dropping leadership: %v", cbErr)
+				} else {
+					remainingSafe := time.Duration(l.leaseUntil()-cbNow.Latest.UnixNano()) - buffer
+					if remainingSafe <= 0 {
+						err = ErrLeaseExpired
+						leader = false
+						l.setToken(0)
+						l.setLeaseUntil(0)
+						remaining = 0
+					} else {
+						hbTimeout := max(remainingSafe, 100*time.Millisecond)
+						hbCtx, hbCancel := context.WithTimeout(ctx, hbTimeout)
+						err = l.heartbeat(hbCtx, clock, leaseDuration, buffer)
+						hbCancel()
+
+						if err != nil {
+							if errors.Is(err, ErrTokenSuperseded) ||
+								errors.Is(err, ErrLeaseExpired) ||
+								errors.Is(err, ErrClockUnsynchronized) {
+								leader = false
+								l.setToken(0)
+								l.setLeaseUntil(0)
+								remaining = 0
+							} else {
+								// Transient DB/network error: drop leadership if our safe
+								// ClockBound lease window is exhausted or clock fails.
+								cbCheck, chkErr := safeNow(clock)
+								if chkErr != nil ||
+									cbCheck.Latest.UnixNano()+buffer.Nanoseconds() >= l.leaseUntil() {
+									leader = false
+									l.setToken(0)
+									l.setLeaseUntil(0)
+									remaining = 0
+								}
+							}
+						}
+					}
+				}
+			} else {
+				leader, remaining, err = l.attemptLeader(ctx, clock, leaseDuration, buffer)
+			}
+
+			// Update latency-derived safety buffer.
+			latency := time.Since(start)
+			if avgLatency == 0 {
+				avgLatency = latency
+			} else {
+				avgLatency = time.Duration(float64(avgLatency)*0.7 + float64(latency)*0.3)
+			}
+
+			buffer = max(avgLatency*3, bufferFloor)
+			buffer = min(buffer, bufferCeil)
+
+			// Re-verify remaining ClockBound safe lease time BEFORE firing callbacks
+			// or arming the sleep timer so a leader never sleeps past expiry.
+			var leaderRem time.Duration
+			if leader {
+				cbPost, postErr := safeNow(clock)
+				if postErr != nil {
+					l.logger.Printf("clockbound post-check failed, dropping leadership: %v", postErr)
+					leader = false
+					l.setToken(0)
+					l.setLeaseUntil(0)
+					remaining = 0
+				} else {
+					leaderRem = time.Duration(l.leaseUntil()-cbPost.Latest.UnixNano()) - buffer
+					if leaderRem <= 0 {
+						leader = false
+						l.setToken(0)
+						l.setLeaseUntil(0)
+						remaining = 0
+					}
+				}
+			}
+
+			if leader != wasLeader || firstRun {
+				if leader {
+					leaderCallback(1)
+				} else {
+					leaderCallback(0)
+				}
+
+				wasLeader = leader
+				firstRun = false
+			}
+
+			if leader {
+				if err != nil {
+					expire = min(max(buffer, leaseDuration/4), max(leaderRem/2, 50*time.Millisecond))
+				} else {
+					expire = (leaseDuration / 2) - time.Since(start) - buffer
+					if expire <= 0 {
+						expire = buffer
+					}
+				}
+				// Never sleep past the remaining ClockBound safe window.
+				if expire > leaderRem {
+					expire = leaderRem
+				}
+				if expire <= 0 {
+					expire = time.Millisecond
+				}
+			} else {
+				if err != nil && remaining == 0 {
+					expire = buffer
+				} else {
+					expire = remaining
+				}
+
+				// Add jitter by up to ~15% of the lease to prevent thundering herd.
+				jitter := time.Duration(rand.Int63n(int64(max(1, leaseDuration/7))))
+				expire += jitter
+				expire -= buffer
+				if expire <= 0 {
+					expire = buffer
+				}
+			}
+
+			timer.Reset(expire)
+
+			if l.debug {
+				me := "not me"
+				if leader {
+					me = "me"
+				}
+
+				l.logger.Printf("expire=%v, buffer=%v, leader active (%v) (%v)", expire, buffer, me, l.Iterations())
+				l.logger.Printf("round %v took %v", l.Iterations(), time.Since(start))
 			}
 		}
 	}()
-
-	return nil
 }
 
-// HasLock returns true if this instance got the lock, together with the lock token.
-func (l *Lock) HasLock() (bool, uint64) {
-	if l.active.Load() == 0 {
-		return false, 0
-	}
-
-	token, _, err := l.getCurrentToken()
-	if err != nil {
-		return false, token
-	}
-
-	if token == l.token() {
-		return true, token
-	}
-
-	return false, token
-}
-
-// HasLock2 is the same as HasLock but returns the leader id as well. Recommended
-// instead of calling both HasLock() and Leader() functions.
-func (l *Lock) HasLock2() (bool, string, uint64) {
-	if l.active.Load() == 0 {
-		return false, "", 0
-	}
-
-	token, w, err := l.getCurrentToken()
-	if err != nil {
-		return false, "", 0
-	}
-
-	if token == l.token() {
-		return true, w, token
-	}
-
-	return false, w, token
-}
-
-// Leader returns the current leader id.
-func (l *Lock) Leader() (string, error) {
-	if l.active.Load() == 0 {
-		return "", ErrNotRunning
-	}
-
-	_, w, err := l.getCurrentToken()
-	return w, err
-}
-
-// Duration returns the duration in main loop in milliseconds.
+// Duration returns the lease duration in seconds.
 func (l *Lock) Duration() int64 { return l.duration }
 
 // Iterations returns the number of iterations done by the main loop.
 func (l *Lock) Iterations() int64 { return l.iter.Load() }
 
+// Active reports whether the main lock loop is running.
+func (l *Lock) Active() bool { return l.active.Load() == 1 }
+
 // Client returns the SQL client.
 func (l *Lock) Client() *sql.DB { return l.db }
 
-func (l *Lock) token() uint64 {
-	l.mtx.Lock()
-	defer l.mtx.Unlock()
-	if l.ttoken == nil {
-		return 0
-	}
+// Id returns the unique id for this instance.
+func (l *Lock) Id() string { return l.id }
 
-	v := fmt.Sprintf("%d", (*l.ttoken).UnixMicro())
-	return xxhash.Sum64String(v)
-}
+func (l *Lock) token() int64 { return l.tok.Load() }
 
-func (l *Lock) setToken(v *time.Time) {
-	l.mtx.Lock()
-	defer l.mtx.Unlock()
-	l.ttoken = v
-}
+func (l *Lock) setToken(v int64) { l.tok.Store(v) }
 
-func (l *Lock) checkLock() (uint64, int64, error) {
-	var token string
-	var diff int64
+func (l *Lock) leaseUntil() int64 { return l.leaseUntilNs.Load() }
 
-	err := func() error {
-		now, _ := l.cb.Now()
-		mt := midTime(now)
-		var q strings.Builder
-		fmt.Fprintf(&q, "select ")
-		fmt.Fprintf(&q, "extract(milliseconds from ($1 - heartbeat)) as diff, ")
-		fmt.Fprintf(&q, "token ")
-		fmt.Fprintf(&q, "from %s ", l.table)
-		fmt.Fprintf(&q, "where name = $2")
-		var rdiff string
-		var rtime time.Time
-		re := l.db.QueryRow(q.String(), mt, l.name).Scan(&rdiff, &rtime)
-		if re == nil {
-			v, pe := strconv.ParseFloat(rdiff, 64)
-			if pe != nil {
-				l.logger.Printf("ParseFloat failed: %v", pe)
-			}
+func (l *Lock) setLeaseUntil(v int64) { l.leaseUntilNs.Store(v) }
 
-			diff = int64(v)
-			token = fmt.Sprintf("%d", rtime.UnixMicro())
-		}
-
-		return re
-	}()
-
-	return xxhash.Sum64String(token), diff, err
-}
-
-func (l *Lock) getCurrentToken() (uint64, string, error) {
-	var q strings.Builder
-	fmt.Fprintf(&q, "select token, writer from %s ", l.table)
-	fmt.Fprintf(&q, "where name = $1")
-	var token time.Time
-	var writer string
-	err := l.db.QueryRow(q.String(), l.name).Scan(&token, &writer)
+func safeNow(clock Clock) (ClockReading, error) {
+	r, err := clock.Now()
 	if err != nil {
-		return 0, writer, err
+		return ClockReading{}, err
 	}
-
-	ts := fmt.Sprintf("%d", token.UnixMicro())
-	return xxhash.Sum64String(ts), writer, nil
+	if r.Status != ClockStatusSynchronized {
+		return ClockReading{}, fmt.Errorf("%w: status=%s", ErrClockUnsynchronized, r.Status)
+	}
+	if r.Earliest.IsZero() || r.Latest.IsZero() || r.Earliest.After(r.Latest) {
+		return ClockReading{}, fmt.Errorf("%w: invalid bounds [%v, %v]", ErrClockUnsynchronized, r.Earliest, r.Latest)
+	}
+	return r, nil
 }
 
-func (l *Lock) heartbeat() {
-	func() {
-		now, _ := l.cb.Now()
-		var q strings.Builder
-		fmt.Fprintf(&q, "update %s ", l.table)
-		fmt.Fprintf(&q, "set heartbeat = $1 ")
-		fmt.Fprintf(&q, "where name = $2")
-		l.db.Exec(q.String(), now.Earliest, l.name)
-	}()
+// attemptLeader tries to acquire or take over the lock.
+// Returns (isLeader, remainingLeaseIfHeld, error).
+func (l *Lock) attemptLeader(ctx context.Context, clock Clock, leaseDuration, buffer time.Duration) (bool, time.Duration, error) {
+	// Lock-free read-only pre-check to avoid write contention / thundering herd.
+	cb0, err := safeNow(clock)
+	if err != nil {
+		return false, 0, err
+	}
 
-	func() {
-		var q strings.Builder
-		rm := fmt.Sprintf("%v_", l.name)
-		fmt.Fprintf(&q, "delete from %s ", l.table)
-		fmt.Fprintf(&q, "where starts_with(name, '%s')", rm)
-		l.db.Exec(q.String()) // best-effort
-	}()
+	var preQ strings.Builder
+	fmt.Fprintf(&preQ, "SELECT owner, token, lease_until FROM %s WHERE name = $1", l.table)
+
+	var currentOwner string
+	var currentToken int64
+	var currentLeaseUntil int64
+	err = l.db.QueryRowContext(ctx, preQ.String(), l.name).Scan(&currentOwner, &currentToken, &currentLeaseUntil)
+	if err == nil {
+		earliestNs := cb0.Earliest.UnixNano()
+		if currentOwner != l.id && earliestNs < currentLeaseUntil {
+			rem := time.Duration(currentLeaseUntil - earliestNs)
+			return false, rem, fmt.Errorf("lock held by %s", currentOwner)
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return false, 0, err
+	}
+
+	// Single atomic statement to acquire or take over the lock.
+	// PostgreSQL's own server clock is never consulted; expiry is evaluated strictly
+	// against ClockBound's Earliest bound (earliest <= T_real).
+	l.logger.Printf("get lock for %v/%v", l.table, l.name)
+	cb1, err := safeNow(clock)
+	if err != nil {
+		return false, 0, err
+	}
+
+	earliestNs := cb1.Earliest.UnixNano()
+	newLeaseUntil := cb1.Latest.UnixNano() + leaseDuration.Nanoseconds()
+
+	var upsertQ strings.Builder
+	fmt.Fprintf(&upsertQ, "INSERT INTO %s (name, owner, token, lease_until) ", l.table)
+	fmt.Fprintf(&upsertQ, "VALUES ($1, $2, 1, $3) ")
+	fmt.Fprintf(&upsertQ, "ON CONFLICT (name) DO UPDATE ")
+	fmt.Fprintf(&upsertQ, "SET owner = EXCLUDED.owner, ")
+	fmt.Fprintf(&upsertQ, "token = %s.token + 1, ", l.table)
+	fmt.Fprintf(&upsertQ, "lease_until = EXCLUDED.lease_until ")
+	fmt.Fprintf(&upsertQ, "WHERE %s.owner = EXCLUDED.owner ", l.table)
+	fmt.Fprintf(&upsertQ, "OR %s.lease_until <= $4 ", l.table)
+	fmt.Fprintf(&upsertQ, "RETURNING token")
+
+	var newToken int64
+	err = l.db.QueryRowContext(ctx, upsertQ.String(), l.name, l.id, newLeaseUntil, earliestNs).Scan(&newToken)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, 0, fmt.Errorf("lock held by another node")
+		}
+		l.logger.Printf("acquire failed: %v", err)
+		return false, 0, err
+	}
+
+	// Verify via ClockBound after the RPC returns that the lease has not already
+	// been consumed by a slow network round-trip or pause.
+	cbAfter, err := safeNow(clock)
+	if err != nil {
+		l.setToken(0)
+		l.setLeaseUntil(0)
+		return false, 0, err
+	}
+	if cbAfter.Latest.UnixNano()+buffer.Nanoseconds() >= newLeaseUntil {
+		l.setToken(0)
+		l.setLeaseUntil(0)
+		return false, 0, ErrLeaseExpired
+	}
+
+	l.setToken(newToken)
+	l.setLeaseUntil(newLeaseUntil)
+	l.logger.Printf("got the lock with token %v", newToken)
+	return true, 0, nil
+}
+
+func (l *Lock) heartbeat(ctx context.Context, clock Clock, leaseDuration, buffer time.Duration) error {
+	cb0, err := safeNow(clock)
+	if err != nil {
+		return err
+	}
+	if cb0.Latest.UnixNano()+buffer.Nanoseconds() >= l.leaseUntil() {
+		return ErrLeaseExpired
+	}
+
+	earliestNs := cb0.Earliest.UnixNano()
+	newLeaseUntil := cb0.Latest.UnixNano() + leaseDuration.Nanoseconds()
+
+	var q strings.Builder
+	fmt.Fprintf(&q, "UPDATE %s ", l.table)
+	fmt.Fprintf(&q, "SET token = token + 1, lease_until = $1 ")
+	fmt.Fprintf(&q, "WHERE name = $2 ")
+	fmt.Fprintf(&q, "AND owner = $3 ")
+	fmt.Fprintf(&q, "AND token = $4 ")
+	fmt.Fprintf(&q, "AND lease_until > $5 ")
+	fmt.Fprintf(&q, "RETURNING token")
+
+	var newToken int64
+	err = l.db.QueryRowContext(ctx, q.String(), newLeaseUntil, l.name, l.id, l.token(), earliestNs).Scan(&newToken)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			l.logger.Printf("heartbeat failed: id=%v, err=%v", l.id, ErrTokenSuperseded)
+			return ErrTokenSuperseded
+		}
+		l.logger.Printf("heartbeat failed: id=%v, err=%v", l.id, err)
+		return err
+	}
+
+	l.setToken(newToken)
+
+	// Confirm the renewed lease is still safely unexpired after the DB round-trip.
+	cbAfter, err := safeNow(clock)
+	if err != nil {
+		l.setLeaseUntil(0)
+		return err
+	}
+	if cbAfter.Latest.UnixNano()+buffer.Nanoseconds() >= newLeaseUntil {
+		l.setLeaseUntil(0)
+		return ErrLeaseExpired
+	}
+
+	l.setLeaseUntil(newLeaseUntil)
+	return nil
+}
+
+// release gracefully yields the lock by expiring lease_until in place while
+// advancing token so fencing token monotonicity is strictly preserved.
+func (l *Lock) release() {
+	tok := l.token()
+	if tok == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var q strings.Builder
+	fmt.Fprintf(&q, "UPDATE %s ", l.table)
+	fmt.Fprintf(&q, "SET lease_until = 0, token = token + 1 ")
+	fmt.Fprintf(&q, "WHERE name = $1 ")
+	fmt.Fprintf(&q, "AND owner = $2 ")
+	fmt.Fprintf(&q, "AND token = $3")
+
+	if _, err := l.db.ExecContext(ctx, q.String(), l.name, l.id, tok); err != nil {
+		l.logger.Printf("release failed: %v", err)
+	}
+}
+
+func (l *Lock) ensureLockTable(ctx context.Context) error {
+	if !l.ensureTable {
+		return nil
+	}
+
+	var ddl strings.Builder
+	fmt.Fprintf(&ddl, "CREATE TABLE IF NOT EXISTS %s (", l.table)
+	fmt.Fprintf(&ddl, "name TEXT PRIMARY KEY,")
+	fmt.Fprintf(&ddl, "owner TEXT NOT NULL,")
+	fmt.Fprintf(&ddl, "token BIGINT NOT NULL,")
+	fmt.Fprintf(&ddl, "lease_until BIGINT NOT NULL")
+	fmt.Fprintf(&ddl, ")")
+
+	if _, err := l.db.ExecContext(ctx, ddl.String()); err != nil {
+		return fmt.Errorf("spindle: failed to ensure lock table %s: %w", l.table, err)
+	}
+
+	return nil
 }
 
 // New returns a lock object with a default of 10s lease duration.
-func New(db *sql.DB, table, name string, o ...Option) *Lock {
+func New(db *sql.DB, table, name string, o ...Option) (*Lock, error) {
+	if !validTableName.MatchString(table) {
+		return nil, ErrInvalidTableName
+	}
+
 	lock := &Lock{
 		db:       db,
 		table:    table,
 		name:     name,
 		id:       uuid.New().String(),
-		mtx:      &sync.Mutex{},
-		duration: 10000,
+		duration: 10,
 	}
 
 	for _, opt := range o {
@@ -449,14 +670,10 @@ func New(db *sql.DB, table, name string, o ...Option) *Lock {
 		lock.logger = log.New(os.Stdout, prefix, log.LstdFlags)
 	}
 
-	if lock.duration < 1000 {
-		lock.logger.Println("setting duration to 1s (minimum)")
-		lock.duration = 1000 // minimum
+	if lock.duration < 5 {
+		lock.logger.Println("setting duration to 5s (minimum)")
+		lock.duration = 5 // minimum
 	}
 
-	return lock
-}
-
-func midTime(now clockbound.Now) time.Time {
-	return now.Earliest.Add(now.Latest.Sub(now.Earliest) / 2)
+	return lock, nil
 }
