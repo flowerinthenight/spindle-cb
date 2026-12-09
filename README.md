@@ -8,7 +8,7 @@
 
 A distributed locking library (port of [spindle v3](https://github.com/flowerinthenight/spindle)) built on [aws/clock-bound](https://github.com/aws/clock-bound) and PostgreSQL (storage).
 
-Production deployments require the [ClockBound daemon](https://github.com/aws/clock-bound) (AWS EC2/EKS) and [CGO](https://pkg.go.dev/cmd/cgo) via [clockbound-ffi-go](https://github.com/flowerinthenight/clockbound-ffi-go). For high-availability leader safety matching Cloud Spanner, back PostgreSQL with synchronous/RPO=0 replication (such as Amazon Aurora PostgreSQL or Amazon RDS Multi-AZ).
+Production deployments require the [ClockBound daemon](https://github.com/aws/clock-bound) (AWS EC2/EKS) and [CGO](https://pkg.go.dev/cmd/cgo) via [clockbound-ffi-go](https://github.com/flowerinthenight/clockbound-ffi-go). For high-availability leader safety matching Cloud Spanner, back PostgreSQL with synchronous/RPO=0 storage such as **Amazon Aurora DSQL** (serverless, active-active across 3 AZs, with no idle instances to pay for), **Amazon Aurora PostgreSQL**, or **Amazon RDS for PostgreSQL (Multi-AZ)**.
 
 ## Use cases
 
@@ -120,7 +120,7 @@ go test -race -v ./...
 CGO_ENABLED=0 go test -v ./...
 ```
 
-### PostgreSQL integration tests
+### PostgreSQL and Aurora DSQL integration tests
 
 Start a local PostgreSQL 16 container and set `POSTGRES_DSN`:
 
@@ -137,6 +137,15 @@ POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disabl
 # Linux without libclockbound installed:
 POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
   CGO_ENABLED=0 go test -v ./...
+```
+
+**Using Amazon Aurora DSQL:** All SQL statements in `spindle-cb` are single-row and extension-free, and work unmodified against Aurora DSQL. Because Aurora DSQL uses short-lived IAM auth tokens (15-minute token validity, 1-hour max connection lifetime), configure your `*sql.DB` with the AWS Aurora DSQL Go connector (`awslabs/aurora-dsql-connectors/go/pgx`) or a `pgx` `BeforeConnect` token generator and `db.SetConnMaxLifetime(45 * time.Minute)`. For quick CLI testing:
+
+```sh
+HOST="<cluster-id>.dsql.<region>.on.aws"
+TOKEN=$(aws dsql generate-db-connect-admin-auth-token --region <region> --hostname "$HOST")
+POSTGRES_DSN="postgres://admin:$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TOKEN")@${HOST}:5432/postgres?sslmode=require" \
+  go test -race -v -run 'TestPostgres' ./...
 ```
 
 ### TLA+ model checking (TLC)
