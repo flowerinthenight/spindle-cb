@@ -102,7 +102,9 @@ func main() {
 
 ## Testing
 
-Unit tests run without AWS ClockBound using an injected test clock (`WithClock`) and an in-memory PostgreSQL-semantics driver:
+### Unit tests (no ClockBound or PostgreSQL required)
+
+Unit tests use an injected test clock (`WithClock`) and an in-memory PostgreSQL-semantics driver covering graceful failover, token supersession, ClockBound `UNKNOWN`/`FREE_RUNNING`/`DISRUPTED` fail-closed handling, stalled RPC rejection, and bounded clock skew:
 
 ```sh
 # macOS (or Linux with libclockbound installed):
@@ -112,22 +114,37 @@ go test -race -v ./...
 CGO_ENABLED=0 go test -v ./...
 ```
 
-To run the PostgreSQL integration tests as well, set `POSTGRES_DSN`:
+### PostgreSQL integration tests
+
+Start a local PostgreSQL 16 container and set `POSTGRES_DSN`:
 
 ```sh
+docker run --rm -d --name spindle-pg \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=spindle \
+  -p 5432:5432 postgres:16
+
+# macOS (or Linux with libclockbound installed):
 POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
   go test -race -v ./...
+
+# Linux without libclockbound installed:
+POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
+  CGO_ENABLED=0 go test -v ./...
 ```
 
-To model-check the TLA+ specification with TLC:
+### TLA+ model checking (TLC)
+
+Verify `UniqueTokens`, `AtMostOneDBLeader`, `ValidDBToken`, `MutualExclusion`, and `MonotonicDBToken` under bounded ClockBound uncertainty (`Epsilon`) and clock-sync faults:
 
 ```sh
-java -cp tla2tools.jar tlc2.TLC -config spindle_tla.cfg spindle_tla.tla
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
+  -workers auto -config spindle_tla.cfg spindle_tla.tla
 ```
 
-## Running the sample on AWS
+### Live AWS / ClockBound 3.0 smoke test
 
-A sample Amazon Linux 2023 cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an EC2 instance or [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with the ClockBound 3.0 daemon and `libclockbound` built and running.
+An Amazon Linux 2023 cloud-init [startup script](./startup-aws-asg.sh) is provided for spinning up an EC2 instance or [Auto Scaling Group](https://docs.aws.amazon.com/autoscaling/ec2/userguide/auto-scaling-groups.html) with the ClockBound 3.0 daemon and `libclockbound` built and running.
 
 ```sh
 # Look up the latest Amazon Linux 2023 x86_64 AMI in your region:
@@ -155,7 +172,12 @@ $ aws autoscaling create-auto-scaling-group \
   --tags Key=Name,Value=spindle-asg \
   --availability-zones {target-zone}
 
-# Run multiple instances of `example` to see locking taking place:
+# On the instance, verify ClockBound 3.0 is active and synced:
+$ systemctl status clockbound
+$ ls -la /var/run/clockbound/shm1 /dev/vmclock0
+
+# Download the static release binary and run multiple instances of `example`:
+$ tar xzf spindle-${VERSION}-x86_64-linux.tar.gz
 $ ./example -db postgres://postgres:pass@loc.rds.amazonaws.com:5432/spindle -dbg
 ```
 
