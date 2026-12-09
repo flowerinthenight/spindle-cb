@@ -6,7 +6,7 @@
 
 ## spindle-cb
 
-A distributed locking library (port of [spindle v3](https://github.com/flowerinthenight/spindle)) built on [aws/clock-bound](https://github.com/aws/clock-bound) and PostgreSQL (storage).
+A distributed locking library (port of [spindle v3](https://github.com/flowerinthenight/spindle)) built on [aws/clock-bound](https://github.com/aws/clock-bound) and PostgreSQL / Aurora DSQL for **AWS environments**. For GCP environments, use the Cloud Spanner-based [spindle](https://github.com/flowerinthenight/spindle) instead.
 
 Production deployments require the [ClockBound daemon](https://github.com/aws/clock-bound) (AWS EC2/EKS) and [CGO](https://pkg.go.dev/cmd/cgo) via [clockbound-ffi-go](https://github.com/flowerinthenight/clockbound-ffi-go). For high-availability leader safety matching Cloud Spanner, back PostgreSQL with synchronous/RPO=0 storage such as **Amazon Aurora DSQL** (serverless, active-active across 3 AZs, with no idle instances to pay for), **Amazon Aurora PostgreSQL**, or **Amazon RDS for PostgreSQL (Multi-AZ)**.
 
