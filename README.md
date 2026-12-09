@@ -10,6 +10,12 @@ A distributed locking library (port of [spindle v3](https://github.com/flowerint
 
 Production deployments require the [ClockBound daemon](https://github.com/aws/clock-bound) (AWS EC2/EKS) and [CGO](https://pkg.go.dev/cmd/cgo) via [clockbound-ffi-go](https://github.com/flowerinthenight/clockbound-ffi-go). For high-availability leader safety matching Cloud Spanner, back PostgreSQL with synchronous/RPO=0 replication (such as Amazon Aurora PostgreSQL or Amazon RDS Multi-AZ).
 
+## Use cases
+
+A primary use case for `spindle-cb` is [leader election](https://en.wikipedia.org/wiki/Leader_election): ensuring a single host, node, or pod leads a cluster and failing over cleanly when that leader stops or crashes.
+
+If you need a more complete package for fleet orchestration (cluster membership tracking, member-to-leader `Send()`, and cluster-wide `Broadcast()`), use **[hedge-cb](https://github.com/flowerinthenight/hedge-cb)** instead of calling `spindle-cb` directly. `hedge-cb` is built on top of `spindle-cb` and handles both leader election and cluster coordination.
+
 ### Key Correctness Properties (v3 Parity)
 
 * **Single-statement atomic acquire/takeover:** Uses PostgreSQL `INSERT ... ON CONFLICT (name) DO UPDATE ... WHERE owner = EXCLUDED.owner OR lease_until <= $earliest RETURNING token`.
