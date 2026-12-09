@@ -16,6 +16,9 @@ A primary use case for `spindle-cb` is [leader election](https://en.wikipedia.or
 
 If you need a more complete package for fleet orchestration (cluster membership tracking, member-to-leader `Send()`, and cluster-wide `Broadcast()`), use **[hedge-cb](https://github.com/flowerinthenight/hedge-cb)** instead of calling `spindle-cb` directly. `hedge-cb` is built on top of `spindle-cb` and handles both leader election and cluster coordination.
 
+> [!NOTE]
+> **A note on costs**: If you do not already have an Amazon RDS (Multi-AZ) or Aurora PostgreSQL database to share, **Amazon Aurora DSQL** is the cheapest RPO=0 option for `spindle-cb` and `hedge-cb`. Aurora DSQL is fully serverless with no instances to provision or pay for when idle, includes a permanent monthly free tier of **100,000 DPUs** and **1 GB-month** of storage, and bills **$8.00 per 1 million DPUs** (US East; varies slightly by region) plus **$0.33 per GB-month** beyond the free tier. For a single lock row with a 10s to 30s lease, typical usage costs **$0 to a few dollars per month**, which is significantly cheaper than a dedicated Multi-AZ RDS/Aurora instance (~$50+/month), Cloud Spanner 100 PUs (~$60 to $127/month), or a 3-node etcd, ZooKeeper, or Consul cluster.
+
 ### Key Correctness Properties (v3 Parity)
 
 * **Single-statement atomic acquire/takeover:** Uses PostgreSQL `INSERT ... ON CONFLICT (name) DO UPDATE ... WHERE owner = EXCLUDED.owner OR lease_until <= $earliest RETURNING token`.
