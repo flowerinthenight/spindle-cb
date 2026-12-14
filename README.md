@@ -133,22 +133,26 @@ docker run --rm -d --name spindle-pg \
   -e POSTGRES_DB=spindle \
   -p 5432:5432 postgres:16
 
+DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable"
+
 # macOS (or Linux with libclockbound installed):
-POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
-  go test -race -v ./...
+POSTGRES_DSN="$DSN" go test -race -v ./...
 
 # Linux without libclockbound installed:
-POSTGRES_DSN="postgres://postgres:postgres@localhost:5432/spindle?sslmode=disable" \
-  CGO_ENABLED=0 go test -v ./...
+POSTGRES_DSN="$DSN" CGO_ENABLED=0 go test -v ./...
 ```
 
 **Using Amazon Aurora DSQL:** All SQL statements in `spindle-cb` are single-row and extension-free, and work unmodified against Aurora DSQL. Because Aurora DSQL uses short-lived IAM auth tokens (15-minute token validity, 1-hour max connection lifetime), configure your `*sql.DB` with the AWS Aurora DSQL Go connector (`awslabs/aurora-dsql-connectors/go/pgx`) or a `pgx` `BeforeConnect` token generator and `db.SetConnMaxLifetime(45 * time.Minute)`. For quick CLI testing:
 
 ```sh
 HOST="<cluster-id>.dsql.<region>.on.aws"
-TOKEN=$(aws dsql generate-db-connect-admin-auth-token --region <region> --hostname "$HOST")
-POSTGRES_DSN="postgres://admin:$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TOKEN")@${HOST}:5432/postgres?sslmode=require" \
-  go test -race -v -run 'TestPostgres' ./...
+TOKEN=$(aws dsql generate-db-connect-admin-auth-token \
+  --region <region> --hostname "$HOST")
+PASS=$(python3 -c \
+  'import sys, urllib.parse as u; print(u.quote(sys.argv[1], safe=""))' \
+  "$TOKEN")
+DSN="postgres://admin:${PASS}@${HOST}:5432/postgres?sslmode=require"
+POSTGRES_DSN="$DSN" go test -race -v -run 'TestPostgres' ./...
 ```
 
 ### TLA+ model checking (TLC)
