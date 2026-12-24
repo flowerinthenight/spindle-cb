@@ -19,7 +19,7 @@ If you need a more complete package for fleet orchestration (cluster membership 
 > [!NOTE]
 > **A note on costs**: If you do not already have an Amazon RDS (Multi-AZ) or Aurora PostgreSQL database to share, **Amazon Aurora DSQL** is the cheapest RPO=0 option for `spindle-cb` and `hedge-cb`. Aurora DSQL is fully serverless with no instances to provision or pay for when idle, includes a permanent monthly free tier of **100,000 DPUs** and **1 GB-month** of storage, and bills **$8.00 per 1 million DPUs** (US East; varies slightly by region) plus **$0.33 per GB-month** beyond the free tier. For a single lock row with a 10s to 30s lease, typical usage costs **$0 to a few dollars per month**, which is significantly cheaper than a dedicated Multi-AZ RDS/Aurora instance (~$50+/month), Cloud Spanner 100 PUs (~$60 to $127/month), or a 3-node etcd, ZooKeeper, or Consul cluster.
 
-### Key Correctness Properties (v3 Parity)
+### Key correctness properties (v3 parity)
 
 * **Single-statement atomic acquire/takeover:** Uses PostgreSQL `INSERT ... ON CONFLICT (name) DO UPDATE ... WHERE owner = EXCLUDED.owner OR lease_until <= $earliest RETURNING token`.
 * **Sound ClockBound interval math (fail closed):** Never collapses `[Earliest, Latest]` into a midpoint and never consults PostgreSQL's server wall clock. Leaders stay active only while `cb.Latest < lease_until - buffer`; challengers take over only when `cb.Earliest >= lease_until`. Any ClockBound error or non-`SYNCHRONIZED` status immediately fails closed and drops leadership.
