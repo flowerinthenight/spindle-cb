@@ -3,7 +3,7 @@ module github.com/flowerinthenight/spindle-cb
 go 1.24.0
 
 require (
-	github.com/flowerinthenight/clockbound-ffi-go v0.2.0-rc.0
+	github.com/flowerinthenight/clockbound-ffi-go v0.2.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.6
 )

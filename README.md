@@ -2,7 +2,7 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/flowerinthenight/spindle-cb.svg)](https://pkg.go.dev/github.com/flowerinthenight/spindle-cb)
 
 > [!IMPORTANT]
-> The `v3` branch (default) targets ClockBound v3 (`main` / `3.0.0-rc.0`+) of the [ClockBound daemon](https://github.com/aws/clock-bound) and aligns with [spindle v3](https://github.com/flowerinthenight/spindle) locking semantics, API, and TLA+ safety invariants. For the legacy ClockBound 2.0 / spindle v2 version, see the `main` branch.
+> The `v3` branch (default) targets ClockBound v3 (`3.0.0`+) of the [ClockBound daemon](https://github.com/aws/clock-bound) and aligns with [spindle v3](https://github.com/flowerinthenight/spindle) locking semantics, API, and TLA+ safety invariants. For the legacy ClockBound 2.0 / spindle v2 version, see the `main` branch.
 
 ## spindle-cb
 
